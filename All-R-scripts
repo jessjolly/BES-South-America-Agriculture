@@ -1,0 +1,1110 @@
+
+install.packages("tidyverse")
+install.packages("data.table")
+install.packages("readxl")
+
+
+#Load required packages
+library(tidyverse)
+library(data.table)
+library(readxl)
+
+
+# CONVERT 
+
+# create function to convert new data into single BEF database format
+read.ra.data <- function(filename){
+  
+  #read in data
+  data <- read_excel(filename, sheet=2)
+  metadata <- read_excel(filename, sheet=1)
+  
+  #rename columns data
+  data<- data %>% rename(DOI = DOI_linked, 
+                         Location = `Location(if multiple)_linked`, 
+                         Taxon = `Taxon(if multiple)_linked`
+  ) 
+  
+  #rename columns metadata
+  metadata<- metadata %>% rename(Location = `Location description (locale, city/state, country)`, 
+                                 Taxon = Study_common_taxon,
+                                 spatial_grain_m2 = `spatial_grain (size of the unit of measurement (i.e quadrat size of 1m^2)`
+  ) 
+  
+  data <- data %>% 
+    mutate_at(vars(DOI, Location, Taxon), na_if, y = "") %>% 
+    fill(DOI, Location, Taxon)
+  
+  metadata <- metadata %>% 
+    mutate_at(vars(Initials), na_if, y = "") %>% 
+    fill(Initials)
+  
+  #merge
+  merged_data <- left_join(metadata, data, by = c("DOI","Location","Taxon"))
+  
+  
+  return(merged_data)
+}
+
+# apply function to extracted data and save 
+collected_data <- read.ra.data("/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/BES_papers_JJ.xlsx")
+write.csv(collected_data, "/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/collected_data.csv", row.names = FALSE)
+
+
+
+# SCALE / STANDARDISE COLLECTED DATA
+
+# Read in raw data (NOT standardised)
+data <- read.csv("Data/collected_data.csv")
+
+# Add numbers/labels to each BEF relationship (some studies might measure more than one relationship)
+data <- setDT(data)[,label:=.GRP, by = c("DOI", "Location", "Taxon", "Biodiversity_x_axis_description","Ecosystem_function_y_axis_description", "Biodiversity_metric")]
+
+# Drop labels where we have no/little data >=5 *can be changed
+entries <- table(data$label)
+entries <- entries[entries >= 5]
+data <- data[data$label %in% names(entries),]
+
+# Biodiversity / ecosystem function must have ≥3 distinct values within each label *can be changed
+data <- data %>%
+  group_by(label) %>%
+  filter(n_distinct(Biodiversity_value_x) >= 3,
+         n_distinct(Ecosystem_function_value_y) >= 3) %>%
+  ungroup()
+
+
+# Function to scale by k standard deviations (e.g. k = 1 or 2 (for categorical data), default is 1)
+scale_sd <- function(x, k = 1) {
+  (x - mean(x)) / (k * sd(x))
+}
+
+# Scale biodiversity / ecosystem function and create new columns
+data <- data %>% 
+  group_by(label) %>% 
+  mutate(
+    across(
+      c(Biodiversity_value_x, Ecosystem_function_value_y),
+      ~ scale_sd(.x, k = 1),
+      .names = "{.col}_scaled"  #adds _scaled to orginal column names
+    )
+  ) %>% 
+  ungroup()
+
+# Function to shift data so minimum = 0 (removes negatives) - can apply to scaled columns
+shift_above_zero <- function(x) {
+  x - min(x)
+}
+
+# Save standardised data
+write.csv(data, "collected_data_standardised.csv")
+
+
+
+
+
+# SCALE PRE-EXISTING 6 BEF PAPERS AS WELL
+
+# Read in raw data (NOT standardised) - sheet 3 (SAag)
+befdata <- read_excel("Data/BEF_DATA_July21.xlsx", sheet = 3)
+
+# Add numbers/labels to each BEF relationship (some studies might measure more than one relationship)
+befdata <- setDT(befdata)[,label:=.GRP, by = c("DOI", "Location", "Taxon", "Biodiversity_x_axis_description","Ecosystem_function_y_axis_description", "Biodiversity_metric")]
+
+# Drop labels where we have no/little data >=5 *can be changed
+entries <- table(data$label)
+entries <- entries[entries >= 5]
+befdata <- befdata[befdata$label %in% names(entries),]
+
+# Biodiversity / ecosystem function must have ≥3 distinct values within each label *can be changed
+befdata <- befdata %>%
+  group_by(label) %>%
+  filter(n_distinct(Biodiversity_value_x) >= 3,
+         n_distinct(Ecosystem_function_value_y) >= 3) %>%
+  ungroup()
+
+# Function to scale by k standard deviations (e.g. k = 1 or 2 (for categorical data), default is 1)
+scale_sd <- function(x, k = 1) {
+  (x - mean(x)) / (k * sd(x))
+}
+
+# Scale biodiversity / ecosystem function and create new columns
+befdata <- befdata %>% 
+  group_by(label) %>% 
+  mutate(
+    across(
+      c(Biodiversity_value_x, Ecosystem_function_value_y),
+      ~ scale_sd(.x, k = 1),
+      .names = "{.col}_scaled"  #adds _scaled to orginal column names
+    )
+  ) %>% 
+  ungroup()
+
+# Function to shift data so minimum = 0 (removes negatives) - can apply to scaled columns
+shift_above_zero <- function(x) {
+  x - min(x)
+}
+
+# save 
+write.csv(befdata, "SAag_BEF_standardised.csv")
+
+
+
+
+# COMBINE COLLECTED DATA WITH PAPERS IN BEF DATABASE
+
+# read in BEF database papers and my new papers
+SAag_BEF_data <- read_csv("/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/SAag_BEF_standardised.csv")
+collected_scaled_data <- read_csv("/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/collected_data_standardised.csv")
+
+# find columns common to both
+common_cols <- intersect(names(SAag_BEF_data), names(collected_scaled_data))
+
+# reassign each BES relationship its own label number
+SAag_BEF_data <- SAag_BEF_data %>% mutate(label = paste0("BEF_", label))
+collected_scaled_data <- collected_scaled_data %>% mutate(label = paste0("collected_", label))
+
+# ensure columns are in the same format between both datasets
+combined_data <- bind_rows(
+  SAag_BEF_data %>% select(all_of(common_cols)) %>% mutate(across(everything(), as.character)),
+  collected_scaled_data   %>% select(all_of(common_cols)) %>% mutate(across(everything(), as.character))
+)
+
+view(combined_data)
+
+# save
+write.csv(combined_data, "/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/combined_SAag_data.csv", row.names = FALSE)
+
+
+
+
+
+install.packages(c("rstanarm", "emmeans", "bayesplot", "dplyr", "ggplot2", "coda"))
+
+library(rstanarm)
+library(emmeans)
+library(bayesplot)
+library(dplyr)
+library(ggplot2)
+library(coda)
+
+
+# 1. Load data
+
+combined_SAag_data <- read.csv("/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/combined_SAag_data.csv", stringsAsFactors = FALSE)
+
+# Rename scaled columns for convenience
+combined_SAag_data <- combined_SAag_data %>%
+  rename(
+    bio_scaled  = Biodiversity_value_x_scaled,
+    es_scaled   = Ecosystem_function_value_y_scaled,
+    service     = Ecosystem_function_metric,
+    landuse     = Predominant_landuse,
+    study_id    = label       # random intercept: each row's study label
+  ) %>%
+  mutate(
+    service  = as.factor(service),
+    landuse  = as.factor(landuse),
+    study_id = as.factor(study_id)
+  )
+
+
+# Sanity check
+cat("Rows:", nrow(combined_SAag_data), "\n")
+cat("Studies (random intercepts):", nlevels(combined_SAag_data$study_id), "\n")
+cat("Service types:", levels(combined_SAag_data$service), "\n")
+cat("Land-use types:", levels(combined_SAag_data$landuse), "\n")
+cat("Missing values in key columns:\n")
+print(colSums(is.na(combined_SAag_data[, c("bio_scaled", "es_scaled", "service", "landuse", "study_id")])))
+
+# Remove rows missing the response or predictor
+combined_clean <- combined_SAag_data %>%
+  filter(!is.na(bio_scaled), !is.na(es_scaled))
+
+write.csv(combined_clean, "/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/combined_clean2.csv", row.names = FALSE)
+
+cat("\nRows after removing NAs:", nrow(combined_clean), "\n")
+cat("Studies (random intercepts):", nlevels(combined_clean$study_id), "\n")
+
+
+
+# 2. Bayesian hierarchical model
+
+set.seed(42)
+
+bes_model <- stan_glmer(
+  es_scaled ~ bio_scaled * service + bio_scaled * landuse + (1 | study_id),
+  data    = combined_clean,
+  family  = gaussian(link = "identity"),
+  chains  = 4,
+  iter    = 8000,
+  warmup  = 2000,
+  cores   = 4,
+  seed    = 42
+)
+
+# Save model object (so no need to refit every session)
+saveRDS(bes_model, "bes_model_COMBINED_3august.rds")
+
+
+
+# 3. Convergence diagnostics
+
+# Gelman-Rubin R-hat: all parameters should be <= 1.01
+rhat_vals <- rhat(bes_model)
+cat("\nMax R-hat:", max(rhat_vals, na.rm = TRUE), "\n")
+cat("Parameters with R-hat > 1.01:", sum(rhat_vals > 1.01, na.rm = TRUE), "\n")
+
+# Trace plots for key fixed-effect parameters (first 6)
+fixed_params <- names(fixef(bes_model))[1:min(6, length(fixef(bes_model)))]
+trace_plot <- mcmc_trace(
+  as.array(bes_model),
+  pars = fixed_params
+)
+
+ggsave("diagnostics_traceplots_final_aug3.png", trace_plot, width = 12, height = 8)
+cat("Trace plots saved to diagnostics_traceplots_final_aug3.png\n")
+
+# Posterior predictive check
+ppc_plot <- pp_check(bes_model, nreps = 50)
+ggsave("diagnostics_ppc_final_aug3.png", ppc_plot, width = 8, height = 5)
+cat("Posterior predictive check saved to diagnostics_ppc_final_aug3.png\n")
+
+
+
+# 4. Extract biodiversity slopes with emtrends
+
+# emtrends estimates the slope of bio_scaled (i.e. effect of biodiversity on
+# ecosystem services) for each combination of service and land-use type.
+
+slopes_service_landuse <- emtrends(
+  bes_model,
+  specs  = ~ service * landuse,
+  var    = "bio_scaled"
+)
+
+slopes_summary <- summary(slopes_service_landuse, point.est = median, infer = TRUE)
+print(slopes_summary)
+
+# Also get marginal slopes by service type alone and land-use type alone
+slopes_service <- emtrends(bes_model, specs = ~ service, var = "bio_scaled")
+slopes_landuse <- emtrends(bes_model, specs = ~ landuse, var = "bio_scaled")
+
+print(summary(slopes_service, point.est = median, infer = TRUE))
+print(summary(slopes_landuse, point.est = median, infer = TRUE))
+
+
+# Save slope summaries to CSV
+write.csv(
+  as.data.frame(summary(slopes_service_landuse, point.est = median, infer = TRUE)),
+  "slopes_service_x_landuse_final_aug3.csv", row.names = FALSE
+)
+
+write.csv(
+  as.data.frame(summary(slopes_service, point.est = median, infer = TRUE)),
+  "slopes_by_service_final_aug3.csv", row.names = FALSE
+)
+
+write.csv(
+  as.data.frame(summary(slopes_landuse, point.est = median, infer = TRUE)),
+  "slopes_by_landuse_final.csv", row.names = FALSE
+)
+
+
+
+# 5. Visualise slopes
+
+slopes_df <- as.data.frame(
+  summary(slopes_service_landuse, point.est = median, infer = TRUE)
+)
+
+# (Column name for the slope estimate is "bio_scaled.trend")
+
+ggplot(slopes_df, aes(x = bio_scaled.trend, y = service, colour = landuse)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(
+    aes(xmin = lower.HPD, xmax = upper.HPD),
+    position = position_dodge(width = 0.4),
+    size = 0.7
+  ) +
+  labs(
+    x      = "Biodiversity slope (posterior median + 95% HPD CI)",
+    y      = "Ecosystem service category",
+    colour = "Land-use type"
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("slopes_plot_combined_final.png", width = 10, height = 6)
+
+
+
+# 6. Land-use summary (median slope across service types within each land use)
+# (mirrors the continent-level post-hoc summaries in the SE Asia paper)
+
+
+landuse_summary <- as.data.frame(
+  summary(emtrends(bes_model, specs = ~ landuse, var = "bio_scaled"), point.est = median, infer = TRUE)
+) %>%
+  rename(median_slope = bio_scaled.trend, lower_HPD = lower.HPD, upper_HPD = upper.HPD)
+
+print(landuse_summary)
+
+ggplot(landuse_summary, aes(x = median_slope, y = landuse)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(xmin = lower_HPD, xmax = upper_HPD), size = 0.8) +
+  labs(
+    x     = "Median biodiversity slope (across service types)",
+    y     = "Land-use type"
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("landuse_summary_plot_combined_final_aug3.png", width = 8, height = 4)
+
+
+
+# VISUALISE SLOPES FOR JUST SERVICE (NO LAND-USE SEPARATION)
+
+# Extract service-level slopes (post-hoc summary across land-use types)
+slopes_service_df <- as.data.frame(
+  summary(emtrends(bes_model, specs = ~ service, var = "bio_scaled"), point.est = median, infer = TRUE)
+) %>%
+  mutate(
+    significance = case_when(
+      lower.HPD > 0 ~ "Positive",
+      upper.HPD < 0 ~ "Negative",
+      TRUE          ~ "Uncertain"
+    ),
+    service = reorder(service, bio_scaled.trend)
+  )
+
+print(slopes_service_df)
+
+
+# Visualise
+ggplot(slopes_service_df, aes(x = bio_scaled.trend, y = service, colour = significance)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(
+    aes(xmin = lower.HPD, xmax = upper.HPD),
+    size = 0.6
+  ) +
+  scale_colour_manual(values = c(
+    "Positive"  = "#0072B2",
+    "Negative"  = "#D55e00",
+    "Uncertain" = "#999999"
+  )) +
+  scale_y_discrete(labels = function(x) gsub("_", " ", x)) +
+  labs(
+    x      = "Biodiversity slope (posterior median + 95% HPD CI)",
+    y      = "",
+    colour = NULL,
+  ) +
+  theme_bw(base_size = 12)
+
+ggsave("slopes_by_service_plot_combined_final_aug.png", width = 10, height = 6)
+
+
+
+
+
+
+library(readxl)
+library(data.table)
+library(dplyr)
+library(rstanarm)
+library(emmeans)
+library(bayesplot)
+library(ggplot2)
+
+
+path_new <- "/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/BEF_DATA_July21.xlsx"
+
+
+# CLEANING FUNCTION: fix case/punctuation/typo and duplicates in service names
+clean_service <- function(x) {
+  x <- trimws(x)
+  x <- gsub("^Other:\\s*", "", x, ignore.case = TRUE)
+  x <- gsub("[, ]+", "_", x)
+  x <- gsub("_+", "_", x)
+  x <- tolower(x)
+  x <- gsub("maintainance", "maintenance", x)
+  x <- gsub("^oceanic_carbon_sequestration$|^oceanic_c_sequestration$", "oceanic_c_sequestration", x)
+  x
+}
+
+
+
+# PREPARING DATASETS
+
+# Function to load, label, filter and standardise a sheet
+prepare_sheet <- function(path, sheet, dataset_label) {
+  
+  df <- read_xlsx(path, sheet = sheet)
+  
+  # Assign BES relationship labels
+  df <- setDT(df)[, label := .GRP, by = c("DOI", "Location", "Taxon",
+                                          "Biodiversity_x_axis_description",
+                                          "Ecosystem_function_y_axis_description",
+                                          "Biodiversity_metric")]
+  df <- as.data.frame(df)
+  
+  # Drop labels with fewer than 5 entries
+  entries <- table(df$label)
+  entries <- entries[entries >= 5]
+  df <- df[df$label %in% names(entries), ]
+  
+  # Require >= 3 distinct values for both biodiversity and ES within each label
+  df <- df %>%
+    group_by(label) %>%
+    filter(n_distinct(Biodiversity_value_x) >= 3,
+           n_distinct(Ecosystem_function_value_y) >= 3) %>%
+    ungroup()
+  
+  # Standardise within each label group
+  scale_sd <- function(x, k = 1) (x - mean(x, na.rm = TRUE)) / (k * sd(x, na.rm = TRUE))
+  
+  df <- df %>%
+    group_by(label) %>%
+    mutate(
+      Biodiversity_value_x_scaled       = scale_sd(Biodiversity_value_x),
+      Ecosystem_function_value_y_scaled = scale_sd(Ecosystem_function_value_y)
+    ) %>%
+    ungroup()
+  
+  df %>% mutate(dataset = dataset_label)
+}
+
+# Load sheet 4 (SA - SAag): all SA data excluding SA agriculture
+sa_non_agri_data <- prepare_sheet(path_new, "SA - SAag", "All SA (non-agricultural)")
+
+# Collected SA agricultural data (already standardised)
+SAag_data <- combined_clean %>% mutate(dataset = "SA agriculture (collected)")
+
+# Make labels unique across datasets (convert study_id back to label for now)
+sa_non_agri_data <- sa_non_agri_data %>% mutate(label = paste0("SAnonagri_", label))
+
+SAag_data <- SAag_data %>% rename(label = study_id)
+SAag_data <- SAag_data %>% mutate(label = paste0("SAagri_", label))
+
+# Sanity checks
+cat("SA non-agricultural data rows:", nrow(sa_non_agri_data),"\n")
+cat("Your collected data rows:", nrow(SAag_data),"\n")
+
+
+
+
+# COMPARISON #   
+
+fix_cols <- c("Sample_start_earliest", "Sample_end_latest", "Date_data_entered",
+              "Experimental_duration_days", "spatial_extent_m2", "spatial_grain_m2",
+              "Biodiversiy_value_SD", "Biodiversiy_value_N",
+              "Ecosystem_function_value_SD", "Ecosystem_function_value_N",
+              "GPS_latitude_centre", "GPS_longitude_centre")
+
+SAag_data <- SAag_data %>% mutate(across(any_of(fix_cols), as.character))
+sa_non_agri_data <- sa_non_agri_data %>% mutate(across(any_of(fix_cols), as.character))
+
+SAag_data <- SAag_data %>%
+  rename(
+    Biodiversity_value_x_scaled       = bio_scaled,
+    Ecosystem_function_value_y_scaled = es_scaled,
+    Ecosystem_function_metric         = service,
+    Predominant_landuse               = landuse
+  )
+
+sa_comparison2 <- bind_rows(SAag_data, sa_non_agri_data) %>%
+  mutate(
+    dataset  = as.factor(dataset),
+    service  = as.factor(clean_service(Ecosystem_function_metric)),
+    landuse  = as.factor(Predominant_landuse),
+    study_id = as.factor(label)
+  ) %>%
+  rename(
+    bio_scaled = Biodiversity_value_x_scaled,
+    es_scaled  = Ecosystem_function_value_y_scaled
+  ) %>%
+  filter(!is.na(bio_scaled), !is.na(es_scaled))
+
+
+# Restrict to service categories present in both datasets
+shared_services <- sa_comparison2 %>%
+  group_by(service, dataset) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(service) %>%
+  filter(n_distinct(dataset) == 2) %>%
+  pull(service) %>%
+  unique()
+
+sa_comparison2 <- sa_comparison2 %>%
+  filter(service %in% shared_services) %>%
+  mutate(service = droplevels(service),
+         study_id = droplevels(study_id))
+
+# Sanity check
+cat("Total rows:", nrow(sa_comparison2), "\n")
+cat("Dataset split:\n")
+print(table(sa_comparison2$dataset))
+cat("Service types:", levels(sa_comparison2$service), "\n")
+cat("Land-use types:", levels(sa_comparison2$landuse), "\n")
+
+# Fast sanity check before the slow Bayesian fit
+lm_check <- lm(es_scaled ~ bio_scaled * service * dataset + landuse, data = sa_comparison2)
+cat("\nlm() sanity check -- NA coefficients:", sum(is.na(coef(lm_check))),
+    "(should be 0 before proceeding to stan_glmer)\n")
+
+
+
+# Fit model
+
+set.seed(42)
+
+bes_model_sa2 <- stan_glmer(
+  es_scaled ~ bio_scaled * service * dataset + landuse + (1 | study_id),
+  data   = sa_comparison2,
+  family = gaussian(link = "identity"),
+  chains = 4,
+  iter   = 8000,
+  warmup = 2000,
+  cores  = 4,
+  seed   = 42
+)
+
+saveRDS(bes_model_sa2, "bes_model_sa_comparison2.rds")
+
+# Convergence diagnostics
+rhat_vals <- rhat(bes_model_sa2)
+cat("Max R-hat:", max(rhat_vals, na.rm = TRUE), "\n")
+cat("Parameters with R-hat > 1.01:", sum(rhat_vals > 1.01, na.rm = TRUE), "\n")
+
+# Posterior predictive check
+ppc_plot <- pp_check(bes_model_sa2, nreps = 50)
+ggsave("diagnostics_ppc_sa_comparison2.png", ppc_plot, width = 8, height = 5)
+
+# Extract slopes -- service x dataset only (landuse is additive, not part
+# of the interaction grid, so it isn't included in the emtrends specs)
+slopes_full_df2 <- as.data.frame(
+  summary(
+    emtrends(bes_model_sa2, specs = ~ service * dataset, var = "bio_scaled"),
+    point.est = median, infer = TRUE
+  )
+)
+
+slopes_full_df2 <- slopes_full_df2 %>%
+  mutate(
+    significance = case_when(
+      lower.HPD > 0 ~ "Positive",
+      upper.HPD < 0 ~ "Negative",
+      TRUE          ~ "Uncertain"
+    ),
+    service = reorder(service, bio_scaled.trend)
+  )
+
+write.csv(slopes_full_df2, "slopes_service_x_dataset_sa_comparison2.csv", row.names = FALSE)
+
+
+
+# Plot 1: both datasets on the same panel
+
+ggplot(slopes_full_df2, aes(x = bio_scaled.trend, y = service, colour = dataset)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(
+    aes(xmin = lower.HPD, xmax = upper.HPD),
+    position = position_dodge(width = 0.4),
+    size = 1
+  ) +
+  scale_colour_manual(values = c(
+    "SA agriculture (collected)" = "green4",
+    "All SA (non-agricultural)"  = "purple4"
+  )) +
+  scale_y_discrete(labels = function(x) {
+    x <- gsub("_", " ", x)
+    x <- tools::toTitleCase(x)
+    x <- gsub("\\bNpp\\b", "NPP", x)
+    x <- gsub("Terrestrial c Sequestration", "Terrestrial C Sequestration", x)
+    x
+  }) +
+  labs(
+    x      = "Biodiversity slope (posterior median + 95% HPD CI)",
+    colour = NULL,
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("slopes_sa_agri_vs_nonagri_final_aug3.png", width = 10, height = 6)
+
+
+
+# Plot 2: Overall slope by dataset
+slopes_dataset_df2 <- as.data.frame(
+  summary(emtrends(bes_model_sa2, specs = ~ dataset, var = "bio_scaled", weights = "proportional"),
+          point.est = median, infer = TRUE)
+)
+
+ggplot(slopes_dataset_df2, aes(x = bio_scaled.trend, y = dataset)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(
+    aes(xmin = lower.HPD, xmax = upper.HPD),
+    size = 0.8
+  ) +
+  labs(
+    x     = "Biodiversity slope (posterior median + 95% HPD CI)",
+    y     = NULL,
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("slopes_sa_overall_comparison2_aug3.png", width = 8, height = 4)
+
+
+
+
+
+library(readxl)
+library(data.table)
+library(dplyr)
+library(rstanarm)
+library(emmeans)
+library(bayesplot)
+library(ggplot2)
+
+path_new <- "/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/BEF_DATA_July21.xlsx"
+
+# Service-name cleaner 
+clean_service <- function(x) {
+  x <- trimws(x)
+  x <- gsub("^Other:\\s*", "", x, ignore.case = TRUE)
+  x <- gsub("[, ]+", "_", x)
+  x <- gsub("_+", "_", x)
+  x <- tolower(x)
+  x <- gsub("maintainance", "maintenance", x)
+  x <- gsub("^oceanic_carbon_sequestration$|^oceanic_c_sequestration$", "oceanic_c_sequestration", x)
+  x
+}
+
+# PREPARING DATASETS
+
+prepare_sheet <- function(path, sheet, dataset_label) {
+  
+  df <- read_xlsx(path, sheet = sheet)
+  
+  df <- setDT(df)[, label := .GRP, by = c("DOI", "Location", "Taxon",
+                                          "Biodiversity_x_axis_description",
+                                          "Ecosystem_function_y_axis_description",
+                                          "Biodiversity_metric")]
+  df <- as.data.frame(df)
+  
+  entries <- table(df$label)
+  entries <- entries[entries >= 5]
+  df <- df[df$label %in% names(entries), ]
+  
+  df <- df %>%
+    group_by(label) %>%
+    filter(n_distinct(Biodiversity_value_x) >= 3,
+           n_distinct(Ecosystem_function_value_y) >= 3) %>%
+    ungroup()
+  
+  scale_sd <- function(x, k = 1) (x - mean(x, na.rm = TRUE)) / (k * sd(x, na.rm = TRUE))
+  
+  df <- df %>%
+    group_by(label) %>%
+    mutate(
+      Biodiversity_value_x_scaled       = scale_sd(Biodiversity_value_x),
+      Ecosystem_function_value_y_scaled = scale_sd(Ecosystem_function_value_y)
+    ) %>%
+    ungroup()
+  
+  df %>% mutate(dataset = dataset_label)
+}
+
+# Load sheet 6 (Global agri - SAag)
+global_agri_data <- prepare_sheet(path_new, "Global agri - SAag", "Global agriculture (excl. SA)")
+
+# Collected SA agricultural data
+SAag_data <- combined_clean %>% mutate(dataset = "SA agriculture (collected)")
+
+# Make labels unique across datasets
+global_agri_data <- global_agri_data %>% mutate(label = paste0("globalagri_", label))
+
+SAag_data <- SAag_data %>% rename(label = study_id)
+SAag_data <- SAag_data %>% mutate(label = paste0("SAagri_", label))
+
+# Sanity checks
+cat("Global agriculture (excl. SA) rows:", nrow(global_agri_data), "\n")
+cat("Your collected data rows:",           nrow(SAag_data),        "\n")
+
+
+# COMPARISON
+
+fix_cols <- c("Sample_start_earliest", "Sample_end_latest", "Date_data_entered",
+              "Experimental_duration_days", "spatial_extent_m2", "spatial_grain_m2",
+              "Biodiversiy_value_SD", "Biodiversiy_value_N",
+              "Ecosystem_function_value_SD", "Ecosystem_function_value_N",
+              "GPS_latitude_centre", "GPS_longitude_centre")
+
+SAag_data <- SAag_data %>% mutate(across(any_of(fix_cols), as.character))
+global_agri_data <- global_agri_data %>% mutate(across(any_of(fix_cols), as.character))
+
+SAag_data <- SAag_data %>%
+  rename(
+    Biodiversity_value_x_scaled       = bio_scaled,
+    Ecosystem_function_value_y_scaled = es_scaled,
+    Ecosystem_function_metric         = service,
+    Predominant_landuse               = landuse
+  )
+
+agri_comparison <- bind_rows(SAag_data, global_agri_data) %>%
+  mutate(
+    dataset  = as.factor(dataset),
+    service  = as.factor(clean_service(Ecosystem_function_metric)),
+    landuse  = as.factor(Predominant_landuse),
+    study_id = as.factor(label)
+  ) %>%
+  rename(
+    bio_scaled = Biodiversity_value_x_scaled,
+    es_scaled  = Ecosystem_function_value_y_scaled
+  ) %>%
+  filter(!is.na(bio_scaled), !is.na(es_scaled))
+
+
+# Restrict to service categories present in both datasets
+shared_landuse_agri <- agri_comparison %>%
+  group_by(landuse, dataset) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(landuse) %>%
+  filter(n_distinct(dataset) == 2) %>%
+  pull(landuse) %>%
+  unique()
+
+agri_comparison <- agri_comparison %>%
+  filter(landuse %in% shared_landuse_agri) %>%
+  mutate(landuse = droplevels(landuse),
+         service = droplevels(service),
+         study_id = droplevels(study_id))
+
+
+# Sanity check
+cat("Total rows:", nrow(agri_comparison), "\n")
+cat("Dataset split:\n")
+print(table(agri_comparison$dataset))
+cat("Service types:", levels(agri_comparison$service), "\n")
+cat("Land-use types:", levels(agri_comparison$landuse), "\n")
+
+
+
+# Fit model
+set.seed(42)
+
+bes_model_agri <- stan_glmer(
+  es_scaled ~ bio_scaled * service * dataset + bio_scaled * landuse * dataset + (1 | study_id),
+  data   = agri_comparison,
+  family = gaussian(link = "identity"),
+  chains = 4,
+  iter   = 8000,
+  warmup = 2000,
+  cores  = 4,
+  seed   = 42
+)
+
+saveRDS(bes_model_agri, "bes_model_agri_comparison_aug3.rds")
+
+
+# Convergence diagnostics
+rhat_vals <- rhat(bes_model_agri)
+cat("Max R-hat:", max(rhat_vals, na.rm = TRUE), "\n")
+cat("Parameters with R-hat > 1.01:", sum(rhat_vals > 1.01, na.rm = TRUE), "\n")
+
+# Posterior predictive check
+ppc_plot <- pp_check(bes_model_agri, nreps = 50)
+ggsave("diagnostics_ppc_agri_comparison.png", ppc_plot, width = 8, height = 5)
+
+
+# EXTRACT SLOPES
+
+# Service slopes by dataset (averaged over landuse)
+slopes_service_dataset <- as.data.frame(
+  summary(
+    emtrends(bes_model_agri, specs = ~ service * dataset, var = "bio_scaled"),
+    point.est = median, infer = TRUE
+  )
+) %>%
+  mutate(
+    significance = case_when(
+      lower.HPD > 0 ~ "Positive",
+      upper.HPD < 0 ~ "Negative",
+      TRUE          ~ "Uncertain"
+    ),
+    service = reorder(service, bio_scaled.trend)
+  )
+
+# Landuse slopes by dataset (averaged over service)
+slopes_landuse_dataset <- as.data.frame(
+  summary(
+    emtrends(bes_model_agri, specs = ~ landuse * dataset, var = "bio_scaled"),
+    point.est = median, infer = TRUE
+  )
+) %>%
+  mutate(
+    significance = case_when(
+      lower.HPD > 0 ~ "Positive",
+      upper.HPD < 0 ~ "Negative",
+      TRUE          ~ "Uncertain"
+    ),
+    landuse = reorder(landuse, bio_scaled.trend)
+  )
+
+write.csv(slopes_service_dataset, "slopes_service_x_dataset_agri.csv", row.names = FALSE)
+write.csv(slopes_landuse_dataset, "slopes_landuse_x_dataset_agri.csv", row.names = FALSE)
+
+
+# Plot 1: service slopes, both datasets on the same panel
+ggplot(slopes_service_dataset, aes(x = bio_scaled.trend, y = service, colour = dataset)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(
+    aes(xmin = lower.HPD, xmax = upper.HPD),
+    position = position_dodge(width = 0.4),
+    size = 1
+  ) +
+  scale_colour_manual(values = c(
+    "SA agriculture (collected)"    = "green3",
+    "Global agriculture (excl. SA)" = "darkgreen"
+  )) +
+  scale_y_discrete(labels = function(x) {
+    x <- gsub("_", " ", x)
+    x <- tools::toTitleCase(x)
+    x <- gsub("\\bNpp\\b", "NPP", x)
+    x <- gsub("Terrestrial c Sequestration", "Terrestrial C Sequestration", x)
+    x
+  }) +
+  labs(
+    x      = "Biodiversity slope (posterior median + 95% HPD CI)",
+    colour = NULL,
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("slopes_SAagri_vs_globalagri_exclSA_aug3.png", width = 10, height = 6)
+
+
+# Plot 2: landuse slopes, both datasets on the same panel 
+ggplot(slopes_landuse_dataset, aes(x = bio_scaled.trend, y = landuse, colour = dataset)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(
+    aes(xmin = lower.HPD, xmax = upper.HPD),
+    position = position_dodge(width = 0.4),
+    size = 1
+  ) +
+  scale_colour_manual(values = c(
+    "SA agriculture (collected)"    = "green3",
+    "Global agriculture (excl. SA)" = "darkgreen"
+  )) +
+  scale_y_discrete(labels = function(x) gsub("_", " ", x)) +
+  labs(
+    x      = "Biodiversity slope (posterior median + 95% HPD CI)",
+    y      = "Land-use type",
+    colour = NULL
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("slopes_landuse_SAagri_vs_globalagri_exclSA_aug3.png", width = 10, height = 5)
+
+
+# Plot 3: Overall slope by dataset (median across service categories --
+# mirrors the continent-level post-hoc summary style used in the SE Asia
+# paper)
+slopes_dataset_df_agri <- as.data.frame(
+  summary(emtrends(bes_model_agri, specs = ~ dataset, var = "bio_scaled", weights = "proportional"),
+          point.est = median, infer = TRUE)
+)
+
+ggplot(slopes_dataset_df_agri, aes(x = bio_scaled.trend, y = dataset)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(
+    aes(xmin = lower.HPD, xmax = upper.HPD),
+    size = 0.8
+  ) +
+  labs(
+    x = "Biodiversity slope (posterior median + 95% HPD CI)",
+    y = NULL
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("slopes_SAagri_vs_globalagri_exclSA_overall.png", width = 8, height = 4)
+
+
+
+
+
+
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(emmeans)
+library(stringr)
+
+
+# 1. Service-level biodiversity slopes from BES model
+
+bes_model <- readRDS("bes_model_COMBINED_3august.rds")
+
+slopes_service_df <- as.data.frame(
+  summary(
+    emtrends(bes_model, specs = ~ service, var = "bio_scaled"),
+    point.est = median, infer = TRUE
+  )
+)
+
+
+
+# 2. Grand median / grand SD of RAW biodiversity values across all SA agricultural relationships
+
+combined_SAag_data <- read.csv(
+  "/Users/jessicajolly/Documents/Research_Project_2026/BES_project/Data/combined_SAag_data.csv",
+  stringsAsFactors = FALSE
+)
+
+view(combined_SAag_data)
+
+
+bio_stats <- combined_SAag_data %>%
+  group_by(label) %>%
+  summarise(
+    median_bio = median(Biodiversity_value_x, na.rm = TRUE),
+    sd_bio     = sd(Biodiversity_value_x,     na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  summarise(
+    grand_median_bio = median(median_bio, na.rm = TRUE),
+    grand_sd_bio     = median(sd_bio,     na.rm = TRUE)
+  )
+
+cat("Grand median biodiversity:", bio_stats$grand_median_bio, "\n")
+cat("Grand SD biodiversity:",     bio_stats$grand_sd_bio,     "\n")
+
+
+
+# 3. Define percentage biodiversity change scenarios and convert each to standardised units: pct_change * (grand_median / grand_sd)
+
+pct_scenarios <- data.frame(
+  scenario       = c("-30%", "-15%", "+15%", "+30%"),
+  pct_bio_change = c(-30, -15, 15, 30)
+) %>%
+  mutate(
+    bio_change_sd = (pct_bio_change / 100) * (bio_stats$grand_median_bio / bio_stats$grand_sd_bio),
+    scenario      = factor(scenario, levels = c("-30%", "-15%", "+15%", "+30%"))
+  )
+
+
+
+#4. Project ecosystem service change (median + 95% HPD) for each service x scenario combination
+
+projections <- slopes_service_df %>%
+  crossing(pct_scenarios) %>%
+  mutate(
+    es_change       = bio_scaled.trend * bio_change_sd,
+    es_change_lower = pmin(lower.HPD * bio_change_sd, upper.HPD * bio_change_sd),
+    es_change_upper = pmax(lower.HPD * bio_change_sd, upper.HPD * bio_change_sd),
+    direction = case_when(
+      es_change_lower > 0 ~ "Positive",
+      es_change_upper < 0 ~ "Negative",
+      TRUE                ~ "Uncertain"
+    )
+  )
+
+
+# Fix service order 
+service_order <- slopes_service_df %>%
+  arrange(bio_scaled.trend) %>%
+  pull(service) %>%
+  as.character()
+
+projections <- projections %>%
+  mutate(service = factor(service, levels = service_order))
+
+write.csv(projections, "es_projections_sensitivity_aug3.csv", row.names = FALSE)
+
+
+
+# 5. Faceted bar chart
+
+ggplot(projections, aes(x = service, y = es_change, fill = direction)) +
+  geom_col() +
+  geom_errorbar(aes(ymin = es_change_lower, ymax = es_change_upper), width = 0.3, colour = "grey30") +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  scale_fill_manual(values = c(
+    "Positive"  = "green4",
+    "Negative"  = "red3",
+    "Uncertain" = "#999999"
+  )) +
+  scale_x_discrete(labels = function(x) str_wrap(gsub("_", " ", x), width = 30)) +
+  labs(
+    x    = NULL,
+    y    = "Projected change in ecosystem service delivery (SD units)",
+    fill = NULL
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    legend.position = "bottom",
+    strip.text      = element_text(size = 11),
+    axis.text.y     = element_text(size = 14, lineheight = 0.85),
+    axis.title.x    = element_text(size = 14, margin = margin(t = 12))
+  )
+
+ggsave("sensitivity_analysis_faceted_aug182.png", width = 10, height = 9)
+
+
+
+
+
+
+install.packages("maps")
+library(maps)
+library(ggplot2)
+
+# Get South America map data
+sa_map <- map_data("world", region = c(
+  "Argentina", "Bolivia", "Brazil", "Chile", "Colombia",
+  "Ecuador", "Guyana", "Paraguay", "Peru", "Suriname",
+  "Uruguay", "Venezuela"
+))
+
+map_data_points <- combined_clean %>%
+  filter(!is.na(GPS_latitude_centre), !is.na(GPS_longitude_centre)) %>%
+  mutate(
+    GPS_latitude_centre = as.numeric(GPS_latitude_centre),
+    GPS_longitude_centre = as.numeric(GPS_longitude_centre)
+  ) %>%
+  distinct(study_id, GPS_latitude_centre, GPS_longitude_centre)
+
+
+map_data_points <- map_data_points %>%
+  mutate(
+    GPS_latitude_centre = as.numeric(GPS_latitude_centre),
+    GPS_longitude_centre = as.numeric(GPS_longitude_centre)
+  )
+
+ggplot() +
+  geom_polygon(data = sa_map, aes(x = long, y = lat, group = group),
+               fill = "grey", colour = "black", linewidth = 0.3) +
+  geom_point(data = map_data_points,
+             aes(x = GPS_longitude_centre, y = GPS_latitude_centre),
+             colour = "darkblue", size = 3, alpha = 0.8) +
+  coord_fixed(1.3, xlim = c(-82, -34), ylim = c(-56, 13)) +
+  labs(
+    x = "Longitude", y = "Latitude"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(panel.grid = element_blank())
+
+ggsave("study_locations_map.png", width = 7, height = 9)
+
+
+
+# check for any missing points/GPS coordinates on map
+
+cat("Total distinct papers (DOI) in combined_clean:", n_distinct(combined_clean$DOI), "\n")
+
+cat("Papers with valid GPS coordinates:",
+    combined_clean %>% filter(!is.na(GPS_latitude_centre), !is.na(GPS_longitude_centre)) %>%
+      pull(DOI) %>% n_distinct(), "\n")
+
+combined_clean %>%
+  group_by(DOI) %>%
+  summarise(has_gps = any(!is.na(GPS_latitude_centre) & !is.na(GPS_longitude_centre)), .groups = "drop") %>%
+  filter(!has_gps)
